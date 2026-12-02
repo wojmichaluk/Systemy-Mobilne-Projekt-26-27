@@ -54,3 +54,11 @@ przytrzymanie przycisku oraz odtworzenie kolejności migania elementów
 Połączyliśmy zmiany wynikające z dodania obu gier i przygotowaliśmy
 ogólny szkielet aplikacji, który pozwala w łatwy sposób dodawać
 kolejne minigry.
+
+#### Tydzień 23.11 - 29.11
+
+W tym tygodniu dodaliśmy zapowiedziane generowanie losowej (ale
+oczywiście zgodnej z regułami gry) planszy do minigry sudoku.
+W połączeniu z losowaną liczbą "usuwanych" pól (od 7 do 9)
+zapewnia to różnorodność rozgrywek, a także odpowiedni poziom
+trudności - około połowa planszy jest nieuzupełniona.
