@@ -20,20 +20,73 @@ type Position = {
   col: number;
 };
 
-function generateBoard(): Board {
-  const raw = [
-    [1, 0, 3, 4],
-    [3, 4, 0, 2],
-    [0, 1, 4, 3],
-    [4, 3, 2, 0],
-  ];
+function shuffle(array: any[]): void {
+  array.sort(() => Math.random() - 0.5)
+}
 
-  return raw.map((row) =>
-    row.map((num) => ({
-      value: num === 0 ? null : num,
-      onStart: num !== 0,
+function generateBoard(): Board {
+  // Helper function
+  const randint = (min: number, max: number) => {
+    return Math.floor(Math.random() * (max - min + 1) + min)
+  }
+
+  const board: Board = Array.from({ length: 4 }, () =>
+    Array.from({ length: 4 }, () => ({
+      value: null,
+      onStart: true,
     }))
   );
+
+  solve(board)
+  const positions: Position[] = []
+
+  for (let i = 0; i < board.length; i++) {
+    for (let j = 0; j < board[0].length; j++) {
+      positions.push({ row: i, col: j})
+    }
+  }
+
+  shuffle(positions)
+  const toClear: number = randint(7, 9)
+
+  for (let i = 0; i < toClear; i++) {
+    board[positions[i].row][positions[i].col] = { value: null, onStart: false }
+  }
+
+  return board
+}
+
+function solve(board: Board, limit: number = 1): number {
+  for (let i = 0; i < board.length; i++) {
+    for (let j = 0; j < board[i].length; j++) {
+      if (board[i][j].value === null) {
+        const nums: number[] = [1, 2, 3, 4]
+        if (limit === 1) shuffle(nums)
+
+        let solutions = 0
+
+        for (const num of nums) {
+          board[i][j].value = num
+
+          if (!hasConflict(board, { row: i, col: j })) {
+            solutions += solve(board, limit)
+
+            if (limit === 1 && solutions === 1) return 1
+            if (solutions >= limit) {
+              board[i][j].value = null
+              return solutions
+            }
+          }
+
+          board[i][j].value = null
+        }
+
+        return solutions
+      }
+    }
+  }
+
+  return 1;
 }
 
 function hasConflict(board: Board, position: Position): boolean {
@@ -55,9 +108,9 @@ function hasConflict(board: Board, position: Position): boolean {
   const startRow = Math.floor(position.row / 2) * 2;
   const startCol = Math.floor(position.col / 2) * 2;
 
-  for (let r = startRow; r < startRow + 2; r++) {
-    for (let c = startCol; c < startCol + 2; c++) {
-      if ((r !== position.row || c !== position.col) && cellValue === board[r][c].value) {
+  for (let i = startRow; i < startRow + 2; i++) {
+    for (let j = startCol; j < startCol + 2; j++) {
+      if ((i !== position.row || j !== position.col) && cellValue === board[i][j].value) {
         return true;
       }
     }
