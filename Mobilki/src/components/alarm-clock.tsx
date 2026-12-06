@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { AppState, Modal, Platform, Pressable, ScrollView, StyleSheet, Vibration, View } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
 
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
-import { getRandomMinigame, MinigameComponent } from '@/components/minigames/registry';
+import { getRandomMinigame, MINIGAMES, MinigameComponent } from '@/components/minigames/registry';
 import { Fonts, Spacing } from '@/constants/theme';
+import { useScreenInsets } from '@/hooks/use-screen-insets';
 import { useTheme } from '@/hooks/use-theme';
+import { createSavedAlarm, loadSavedAlarms, persistSavedAlarms, type SavedAlarm } from '@/lib/saved-alarms';
 
 const ALARM_CHANNEL = 'alarm';
 
@@ -120,21 +122,62 @@ async function cancelAlarmNotification(id: string | null) {
   }
 }
 
+function byTime(a: SavedAlarm, b: SavedAlarm) {
+  return a.hour * 60 + a.minute - (b.hour * 60 + b.minute);
+}
+
+async function scheduleSaved(alarm: SavedAlarm) {
+  await cancelAlarmNotification(alarm.notificationId);
+  if (!alarm.enabled) {
+    return { alarm: { ...alarm, notificationId: null, nextFire: null }, warning: null as string | null };
+  }
+
+  const next = nextAlarmDate(alarm.hour, alarm.minute);
+  const result = await scheduleAlarmNotification(next);
+  return {
+    alarm: { ...alarm, notificationId: result.id, nextFire: next.getTime() },
+    warning: result.warning,
+  };
+}
+
+const RING_GRACE_MS = 30 * 60 * 1000;
+
+function shouldRing(alarm: SavedAlarm, at: number) {
+  return (
+    alarm.enabled &&
+    alarm.nextFire != null &&
+    alarm.nextFire <= at &&
+    at - alarm.nextFire <= RING_GRACE_MS
+  );
+}
+
+function isStale(alarm: SavedAlarm, at: number) {
+  return alarm.enabled && alarm.nextFire != null && alarm.nextFire <= at && !shouldRing(alarm, at);
+}
+
 export function AlarmClock() {
   const theme = useTheme();
+  const insets = useScreenInsets();
   const [now, setNow] = useState<Date | null>(null);
   const [hour, setHour] = useState(7);
   const [minute, setMinute] = useState(0);
-  const [armed, setArmed] = useState(false);
-  const [target, setTarget] = useState<Date | null>(null);
+  const [alarms, setAlarms] = useState<SavedAlarm[]>([]);
+  const [ready, setReady] = useState(false);
   const [ringing, setRinging] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [ActiveMinigame, setActiveMinigame] = useState<MinigameComponent | null>(null);
-  const notificationId = useRef<string | null>(null);
-  const request = useRef(0);
-  const armedRef = useRef(false);
-  const targetRef = useRef<Date | null>(null);
+  const alarmsRef = useRef<SavedAlarm[]>([]);
+  const chain = useRef(Promise.resolve());
+  const runLocked = useRef(<T,>(task: () => Promise<T>) => {
+    const result = chain.current.then(task, task);
+    chain.current = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }).current;
 
   useEffect(() => {
     const start = new Date();
@@ -145,6 +188,40 @@ export function AlarmClock() {
     const id = setInterval(() => setNow(new Date()), 1000);
     return () => clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    void runLocked(async () => {
+      const loaded = await loadSavedAlarms();
+      const at = Date.now();
+      const next: SavedAlarm[] = [];
+      let warning: string | null = null;
+      let due = false;
+
+      for (const alarm of loaded) {
+        if (shouldRing(alarm, at)) {
+          due = true;
+          next.push(alarm);
+          continue;
+        }
+        const scheduled = await scheduleSaved(alarm);
+        warning = scheduled.warning ?? warning;
+        next.push(scheduled.alarm);
+      }
+
+      next.sort(byTime);
+      await persistSavedAlarms(next);
+      if (!active) return;
+      alarmsRef.current = next;
+      setAlarms(next);
+      setNotice(warning);
+      setReady(true);
+      if (due) setRinging(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [runLocked]);
 
   useEffect(() => {
     let received: Subscription | undefined;
@@ -172,10 +249,15 @@ export function AlarmClock() {
       }
     });
 
-    const appState = AppState.addEventListener('change', (next) => {
-      const due = targetRef.current;
-      if (next === 'active' && armedRef.current && due && Date.now() >= due.getTime()) {
+    const appState = AppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active') return;
+      const at = Date.now();
+      if (alarmsRef.current.some((alarm) => shouldRing(alarm, at))) {
         setRinging(true);
+        return;
+      }
+      if (alarmsRef.current.some((alarm) => isStale(alarm, at))) {
+        void runLocked(() => refreshStale(at));
       }
     });
 
@@ -188,11 +270,11 @@ export function AlarmClock() {
   }, []);
 
   useEffect(() => {
-    if (!armed || !target || ringing || now == null) return;
-    if (now.getTime() >= target.getTime()) {
+    if (ringing || now == null) return;
+    if (alarms.some((alarm) => shouldRing(alarm, now.getTime()))) {
       setRinging(true);
     }
-  }, [armed, now, ringing, target]);
+  }, [alarms, now, ringing]);
 
   useEffect(() => {
     if (!ringing || Platform.OS === 'web') return;
@@ -207,83 +289,197 @@ export function AlarmClock() {
     };
   }, [ringing]);
 
-  async function clearNotification() {
-    const id = notificationId.current;
-    notificationId.current = null;
-    await cancelAlarmNotification(id);
+  useEffect(() => {
+    if (!ringing || Platform.OS === 'web') return;
+    let removed = false;
+    let level = 0;
+    let player:
+      | {
+          loop: boolean;
+          play: () => void;
+          remove: () => void;
+          volume: number;
+          shouldCorrectPitch: boolean;
+          setPlaybackRate: (rate: number) => void;
+        }
+      | undefined;
+
+    const applyIntensity = () => {
+      if (!player) return;
+      const step = Math.min(level, 8);
+      const rate = Math.min(2, 1 + step * 0.14);
+      player.shouldCorrectPitch = false;
+      player.volume = 1;
+      player.setPlaybackRate(rate);
+    };
+
+    const intensityTimer = setInterval(() => {
+      level += 1;
+      applyIntensity();
+    }, 20_000);
+
+    void (async () => {
+      try {
+        const { createAudioPlayer, setAudioModeAsync } = await import('expo-audio');
+        await setAudioModeAsync({
+          playsInSilentMode: true,
+          interruptionMode: 'doNotMix',
+          shouldPlayInBackground: true,
+        });
+        if (removed) return;
+        const nextPlayer = createAudioPlayer(require('@/assets/sounds/alarm.wav'));
+        nextPlayer.loop = true;
+        nextPlayer.volume = 1;
+        player = nextPlayer;
+        if (removed) {
+          nextPlayer.remove();
+          return;
+        }
+        nextPlayer.play();
+        applyIntensity();
+      } catch {
+        // Wibracja zostaje, nawet gdy odtworzenie dźwięku się nie uda.
+      }
+    })();
+
+    return () => {
+      removed = true;
+      clearInterval(intensityTimer);
+      player?.remove();
+    };
+  }, [ringing]);
+
+  async function refreshStale(at: number) {
+    const next: SavedAlarm[] = [];
+    for (const alarm of alarmsRef.current) {
+      if (isStale(alarm, at)) {
+        next.push((await scheduleSaved(alarm)).alarm);
+      } else {
+        next.push(alarm);
+      }
+    }
+    next.sort(byTime);
+    alarmsRef.current = next;
+    setAlarms(next);
+    await persistSavedAlarms(next);
   }
 
-  async function disarm() {
-    request.current += 1;
-    armedRef.current = false;
-    targetRef.current = null;
-    setActiveMinigame(null);
-    setArmed(false);
-    setTarget(null);
-    setRinging(false);
-    setNotice(null);
-    await clearNotification();
-    try {
-      const Notifications = await import('expo-notifications');
-      Notifications.clearLastNotificationResponse();
-      await Notifications.dismissAllNotificationsAsync();
-    } catch {
-      // Na webie systemowe powiadomienia nie zawsze dają się zamknąć.
-    }
+  function commit(next: SavedAlarm[]) {
+    const sorted = [...next].sort(byTime);
+    alarmsRef.current = sorted;
+    setAlarms(sorted);
+    return persistSavedAlarms(sorted);
   }
 
   function openRandomMinigame() {
     setActiveMinigame(() => getRandomMinigame());
   }
 
+  function openGame(component: MinigameComponent) {
+    setActiveMinigame(() => component);
+  }
+
+  function closeTry() {
+    setActiveMinigame(null);
+    setPickerOpen(false);
+  }
+
   function handleMinigameSuccess() {
     setActiveMinigame(null);
-    if (ringing) void disarm();
+    setPickerOpen(false);
+    if (!ringing) return;
+    setRinging(false);
+    void runLocked(async () => {
+      const at = Date.now();
+      const next: SavedAlarm[] = [];
+      for (const alarm of alarmsRef.current) {
+        if (alarm.enabled && alarm.nextFire != null && alarm.nextFire <= at + 5000) {
+          next.push((await scheduleSaved(alarm)).alarm);
+        } else {
+          next.push(alarm);
+        }
+      }
+      await commit(next);
+      try {
+        const Notifications = await import('expo-notifications');
+        Notifications.clearLastNotificationResponse();
+        await Notifications.dismissAllNotificationsAsync();
+      } catch {
+        // Na webie systemowe powiadomienia nie zawsze dają się zamknąć.
+      }
+    });
   }
 
   function changeHour(delta: number) {
     setHour((value) => (value + delta + 24) % 24);
-    if (armed) void disarm();
   }
 
   function changeMinute(delta: number) {
     setMinute((value) => (value + delta + 60) % 60);
-    if (armed) void disarm();
   }
 
-  async function arm() {
-    const token = ++request.current;
-    setSaving(true);
-    try {
-      await clearNotification();
-      const next = nextAlarmDate(hour, minute);
-      const result = await scheduleAlarmNotification(next);
-      if (token !== request.current) {
-        await cancelAlarmNotification(result.id);
+  function saveAlarm() {
+    void runLocked(async () => {
+      if (alarmsRef.current.some((alarm) => alarm.hour === hour && alarm.minute === minute)) {
+        setNotice('Taki budzik jest już zapisany.');
         return;
       }
-      notificationId.current = result.id;
-      targetRef.current = next;
-      armedRef.current = true;
-      setTarget(next);
-      setArmed(true);
-      setRinging(Date.now() >= next.getTime());
-      setNotice(result.warning);
-    } catch {
-      if (token !== request.current) return;
-      setArmed(false);
-      setTarget(null);
-      setNotice('Nie udało się ustawić budzika.');
-    } finally {
-      if (token === request.current) setSaving(false);
-    }
+      setSaving(true);
+      try {
+        const scheduled = await scheduleSaved(createSavedAlarm(hour, minute));
+        await commit([...alarmsRef.current, scheduled.alarm]);
+        setNotice(scheduled.warning ?? 'Budzik zapisany. Zadzwoni codziennie.');
+      } catch {
+        setNotice('Nie udało się zapisać budzika.');
+      } finally {
+        setSaving(false);
+      }
+    });
   }
 
-  const tomorrow = target != null && now != null && target.getDate() !== now.getDate();
+  function toggleAlarm(id: string) {
+    void runLocked(async () => {
+      setSaving(true);
+      try {
+        const next: SavedAlarm[] = [];
+        let warning: string | null = null;
+        for (const alarm of alarmsRef.current) {
+          if (alarm.id !== id) {
+            next.push(alarm);
+            continue;
+          }
+          const scheduled = await scheduleSaved({ ...alarm, enabled: !alarm.enabled });
+          warning = scheduled.warning;
+          next.push(scheduled.alarm);
+        }
+        await commit(next);
+        if (warning) setNotice(warning);
+      } catch {
+        setNotice('Nie udało się zmienić budzika.');
+      } finally {
+        setSaving(false);
+      }
+    });
+  }
+
+  function deleteAlarm(id: string) {
+    void runLocked(async () => {
+      const current = alarmsRef.current.find((alarm) => alarm.id === id);
+      await cancelAlarmNotification(current?.notificationId ?? null);
+      await commit(alarmsRef.current.filter((alarm) => alarm.id !== id));
+      setNotice(null);
+    });
+  }
+
+  const soonest = alarms
+    .filter((alarm) => alarm.enabled && alarm.nextFire != null)
+    .sort((a, b) => (a.nextFire ?? 0) - (b.nextFire ?? 0))[0];
+  const soonestDate = soonest?.nextFire != null ? new Date(soonest.nextFire) : null;
+  const tomorrow = soonestDate != null && now != null && soonestDate.getDate() !== now.getDate();
 
   return (
-    <ThemedView style={styles.container}>
-      <SafeAreaView style={styles.safeArea}>
+    <ThemedView style={[styles.container, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
+      <View style={styles.safeArea}>
         <ScrollView
           contentContainerStyle={styles.scroll}
           showsVerticalScrollIndicator={false}
@@ -313,9 +509,11 @@ export function AlarmClock() {
         </ThemedView>
 
         <ThemedText type="small" themeColor="textSecondary" style={styles.status}>
-          {armed && target
-            ? `Zadzwoni ${tomorrow ? 'jutro ' : ''}o ${pad(target.getHours())}:${pad(target.getMinutes())}${now ? `, ${formatRemaining(target, now)}` : ''}`
-            : 'Wybierz godzinę i ustaw budzik.'}
+          {soonestDate
+            ? `Następny zadzwoni ${tomorrow ? 'jutro ' : ''}o ${pad(soonestDate.getHours())}:${pad(soonestDate.getMinutes())}${now ? `, ${formatRemaining(soonestDate, now)}` : ''}`
+            : ready
+              ? 'Wybierz godzinę i zapisz budzik.'
+              : 'Wczytuję zapisane budziki…'}
         </ThemedText>
         {notice ? (
           <ThemedText type="small" themeColor="textSecondary" style={styles.status}>
@@ -325,33 +523,65 @@ export function AlarmClock() {
 
         <Pressable
           accessibilityRole="button"
-          disabled={saving}
-          onPress={() => void (armed ? disarm() : arm())}
+          disabled={saving || !ready}
+          onPress={saveAlarm}
           style={({ pressed }) => [
             styles.mainButton,
-            {
-              backgroundColor: armed ? theme.backgroundSelected : '#3c87f7',
-              opacity: pressed || saving ? 0.7 : 1,
-            },
+            { backgroundColor: '#3c87f7', opacity: pressed || saving || !ready ? 0.7 : 1 },
           ]}>
-          <ThemedText style={{ color: armed ? theme.text : '#ffffff' }}>
-            {armed ? 'Anuluj' : saving ? 'Ustawiam…' : 'Ustaw budzik'}
-          </ThemedText>
+          <ThemedText style={styles.mainLabel}>{saving ? 'Zapisuję…' : 'Zapisz budzik'}</ThemedText>
         </Pressable>
         <Pressable
           accessibilityRole="button"
-          onPress={openRandomMinigame}
+          onPress={() => setPickerOpen(true)}
           style={({ pressed }) => [
             styles.testButton,
             { backgroundColor: theme.backgroundElement, opacity: pressed ? 0.7 : 1 },
           ]}>
           <ThemedText>Wypróbuj grę</ThemedText>
         </Pressable>
+
+        <View style={styles.saved}>
+          <ThemedText type="subtitle">Zapisane</ThemedText>
+          {alarms.length === 0 ? (
+            <ThemedText type="small" themeColor="textSecondary">
+              Brak zapisanych budzików.
+            </ThemedText>
+          ) : (
+            alarms.map((alarm) => (
+              <View key={alarm.id} style={[styles.savedRow, { backgroundColor: theme.backgroundElement }]}>
+                <View style={styles.savedTime}>
+                  <ThemedText style={styles.savedClock}>
+                    {pad(alarm.hour)}:{pad(alarm.minute)}
+                  </ThemedText>
+                  <ThemedText type="small" themeColor="textSecondary">
+                    {alarm.enabled ? 'Włączony, codziennie' : 'Wyłączony'}
+                  </ThemedText>
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={alarm.enabled ? 'Wyłącz budzik' : 'Włącz budzik'}
+                  disabled={saving}
+                  onPress={() => toggleAlarm(alarm.id)}
+                  style={({ pressed }) => [styles.savedAction, { opacity: pressed || saving ? 0.7 : 1 }]}>
+                  <ThemedText type="small">{alarm.enabled ? 'Wyłącz' : 'Włącz'}</ThemedText>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Usuń budzik"
+                  onPress={() => deleteAlarm(alarm.id)}
+                  style={({ pressed }) => [styles.savedAction, { opacity: pressed ? 0.7 : 1 }]}>
+                  <ThemedText type="small">Usuń</ThemedText>
+                </Pressable>
+              </View>
+            ))
+          )}
+        </View>
         </ScrollView>
-      </SafeAreaView>
+      </View>
 
       {ringing ? (
-        <View style={styles.ringing}>
+        <View style={[styles.ringing, { paddingTop: insets.top + Spacing.four, paddingBottom: insets.bottom + Spacing.four }]}>
           <ThemedText type="title" style={styles.ringingTitle}>
             Budzik
           </ThemedText>
@@ -368,27 +598,62 @@ export function AlarmClock() {
       ) : null}
 
       <Modal
-        visible={ActiveMinigame !== null}
+        visible={pickerOpen || ActiveMinigame !== null}
         animationType="slide"
         presentationStyle="fullScreen"
         onRequestClose={() => {
-          if (!ringing) setActiveMinigame(null);
+          if (!ringing) closeTry();
         }}>
+        <GestureHandlerRootView style={styles.minigame}>
         {ActiveMinigame ? (
           <View style={styles.minigame}>
             <ActiveMinigame onSuccess={handleMinigameSuccess} />
             {!ringing ? (
-              <SafeAreaView pointerEvents="box-none" style={styles.closeTestWrap}>
+              <View pointerEvents="box-none" style={[styles.closeTestWrap, { top: insets.top }]}>
                 <Pressable
                   accessibilityRole="button"
-                  onPress={() => setActiveMinigame(null)}
-                  style={styles.closeTest}>
+                  onPress={closeTry}
+                  style={[styles.closeTest, { backgroundColor: theme.backgroundElement }]}>
                   <ThemedText type="small">Zamknij test</ThemedText>
                 </Pressable>
-              </SafeAreaView>
+              </View>
             ) : null}
           </View>
-        ) : null}
+        ) : (
+          <ThemedView style={styles.picker}>
+            <View style={[styles.pickerBody, { paddingTop: insets.top + Spacing.three, paddingBottom: insets.bottom }]}>
+              <ThemedText type="subtitle">Wybierz grę</ThemedText>
+              <ThemedText type="small" themeColor="textSecondary">
+                Sprawdź jedną z gier, zanim ustawisz budzik.
+              </ThemedText>
+              {MINIGAMES.map((game) => (
+                <Pressable
+                  key={game.id}
+                  accessibilityRole="button"
+                  onPress={() => openGame(game.Component)}
+                  style={({ pressed }) => [
+                    styles.gameCard,
+                    { backgroundColor: theme.backgroundElement, opacity: pressed ? 0.7 : 1 },
+                  ]}>
+                  <ThemedText>{game.title}</ThemedText>
+                  <ThemedText type="small" themeColor="textSecondary">
+                    {game.description}
+                  </ThemedText>
+                </Pressable>
+              ))}
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setPickerOpen(false)}
+                style={({ pressed }) => [
+                  styles.testButton,
+                  { backgroundColor: theme.backgroundElement, opacity: pressed ? 0.7 : 1 },
+                ]}>
+                <ThemedText>Wróć</ThemedText>
+              </Pressable>
+            </View>
+          </ThemedView>
+        )}
+        </GestureHandlerRootView>
       </Modal>
     </ThemedView>
   );
@@ -492,6 +757,9 @@ const styles = StyleSheet.create({
     borderRadius: 16,
     paddingVertical: Spacing.three,
   },
+  mainLabel: {
+    color: '#ffffff',
+  },
   testButton: {
     alignSelf: 'stretch',
     alignItems: 'center',
@@ -537,7 +805,50 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing.four,
   },
   closeTest: {
+    marginTop: Spacing.two,
+    borderRadius: 12,
     paddingVertical: Spacing.two,
     paddingHorizontal: Spacing.three,
+  },
+  picker: {
+    flex: 1,
+  },
+  pickerBody: {
+    flex: 1,
+    gap: Spacing.three,
+    paddingHorizontal: Spacing.four,
+    paddingTop: Spacing.three,
+  },
+  gameCard: {
+    alignSelf: 'stretch',
+    gap: Spacing.one,
+    borderRadius: 16,
+    padding: Spacing.four,
+  },
+  saved: {
+    alignSelf: 'stretch',
+    gap: Spacing.two,
+  },
+  savedRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.two,
+    borderRadius: 16,
+    paddingVertical: Spacing.three,
+    paddingHorizontal: Spacing.three,
+  },
+  savedTime: {
+    flex: 1,
+    gap: Spacing.one,
+  },
+  savedClock: {
+    fontFamily: Fonts.mono,
+    fontSize: 28,
+    lineHeight: 34,
+    fontWeight: '600',
+  },
+  savedAction: {
+    paddingVertical: Spacing.two,
+    paddingHorizontal: Spacing.two,
   },
 });
