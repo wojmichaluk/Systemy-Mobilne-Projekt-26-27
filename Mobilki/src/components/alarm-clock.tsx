@@ -163,12 +163,14 @@ export function AlarmClock() {
         openGame(event.notification);
       });
 
-      const last = Notifications.getLastNotificationResponse();
-      if (last && isAlarmNotification(last.notification)) {
-        const stamp = last.notification.date;
-        const firedAt = stamp > 10_000_000_000 ? stamp : stamp * 1000;
-        if (Date.now() - firedAt < 2 * 60 * 1000) setRinging(true);
-        Notifications.clearLastNotificationResponse();
+      if (Platform.OS !== 'web') {
+        const last = Notifications.getLastNotificationResponse();
+        if (last && isAlarmNotification(last.notification)) {
+          const stamp = last.notification.date;
+          const firedAt = stamp > 10_000_000_000 ? stamp : stamp * 1000;
+          if (Date.now() - firedAt < 2 * 60 * 1000) setRinging(true);
+          Notifications.clearLastNotificationResponse();
+        }
       }
     });
 
