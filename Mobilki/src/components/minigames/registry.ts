@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlarmDismissGame } from '@/components/minigames/alarm-dismiss-game';
+import { Quiz } from '@/components/minigames/quiz';
 import { Sudoku } from '@/components/minigames/sudoku';
 
 export type MinigameProps = {
@@ -27,6 +28,12 @@ export const MINIGAMES: MinigameDefinition[] = [
     title: 'Sudoku',
     description: 'Uzupełnij planszę 4×4.',
     Component: Sudoku,
+  },
+  {
+    id: 'quiz',
+    title: 'Quiz',
+    description: 'Jedno pytanie. Zła odpowiedź blokuje kolejną próbę na 30 sekund.',
+    Component: Quiz,
   },
 ];
 
