@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { AppState, Modal, Platform, Pressable, ScrollView, StyleSheet, Vibration, View } from 'react-native';
+import { AppState, BackHandler, Modal, Platform, Pressable, ScrollView, StyleSheet, Vibration, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 
 import { ThemedText } from '@/components/themed-text';
@@ -10,7 +10,9 @@ import { useScreenInsets } from '@/hooks/use-screen-insets';
 import { useTheme } from '@/hooks/use-theme';
 import { createSavedAlarm, loadSavedAlarms, persistSavedAlarms, type SavedAlarm } from '@/lib/saved-alarms';
 
-const ALARM_CHANNEL = 'alarm';
+const ALARM_CHANNEL = 'alarm-v2';
+const ALARM_SOUND = 'alarm.wav';
+const EXACT_ALARM_WARNING = 'Brak zgody na dokładny alarm. Godzina może się przesunąć.';
 
 function pad(value: number) {
   return String(value).padStart(2, '0');
@@ -53,27 +55,55 @@ function isAlarmNotification(notification: { request: { content: { data?: unknow
   return alarm === true || alarm === 'true';
 }
 
+let exactAlarmAsked = false;
+
 async function prepareNotifications() {
   const Notifications = await import('expo-notifications');
   Notifications.setNotificationHandler({
     handleNotification: async () => ({
-      shouldPlaySound: true,
+      shouldPlaySound: false,
       shouldSetBadge: false,
       shouldShowBanner: true,
       shouldShowList: true,
     }),
   });
   if (Platform.OS === 'android') {
+    try {
+      await Notifications.deleteNotificationChannelAsync('alarm');
+    } catch {
+      // Stary kanał mógł już nie istnieć. Jego dźwięku Android i tak nie pozwala zmienić.
+    }
     await Notifications.setNotificationChannelAsync(ALARM_CHANNEL, {
       name: 'Budzik',
       importance: Notifications.AndroidImportance.MAX,
       vibrationPattern: [0, 500, 200, 500],
+      sound: ALARM_SOUND,
+      audioAttributes: {
+        usage: Notifications.AndroidAudioUsage.ALARM,
+        contentType: Notifications.AndroidAudioContentType.SONIFICATION,
+      },
     });
   }
   return Notifications;
 }
 
-async function scheduleAlarmNotification(date: Date) {
+async function exactAlarmWarning(
+  Notifications: Awaited<ReturnType<typeof prepareNotifications>>,
+) {
+  if (Platform.OS !== 'android') return null;
+  try {
+    let permission = await Notifications.getExactAlarmPermissionsAsync();
+    if (!permission.granted && permission.canAskAgain && !exactAlarmAsked) {
+      exactAlarmAsked = true;
+      permission = await Notifications.requestExactAlarmPermissionsAsync();
+    }
+    return permission.granted ? null : EXACT_ALARM_WARNING;
+  } catch {
+    return EXACT_ALARM_WARNING;
+  }
+}
+
+async function scheduleAlarmNotification(hour: number, minute: number) {
   const Notifications = await prepareNotifications();
   if (!Notifications) {
     return { id: null, warning: 'W przeglądarce budzik działa tylko przy otwartej karcie.' };
@@ -91,21 +121,28 @@ async function scheduleAlarmNotification(date: Date) {
     };
   }
 
+  const exactWarning = await exactAlarmWarning(Notifications);
+
   try {
     const id = await Notifications.scheduleNotificationAsync({
       content: {
         title: 'Budzik',
         body: 'Pora wstawać',
-        sound: true,
+        sound: ALARM_SOUND,
+        priority: Notifications.AndroidNotificationPriority.MAX,
+        vibrate: [0, 500, 200, 500],
+        autoDismiss: false,
         data: { alarm: true },
       },
       trigger: {
-        type: Notifications.SchedulableTriggerInputTypes.DATE,
-        date,
+        type: Notifications.SchedulableTriggerInputTypes.DAILY,
+        hour,
+        minute,
         channelId: ALARM_CHANNEL,
+        ...(Platform.OS === 'android' ? { delivery: 'alarmClock' as const } : {}),
       },
     });
-    return { id, warning: null as string | null };
+    return { id, warning: exactWarning };
   } catch (error) {
     if (Platform.OS !== 'web') throw error;
     return {
@@ -133,7 +170,7 @@ async function scheduleSaved(alarm: SavedAlarm) {
   }
 
   const next = nextAlarmDate(alarm.hour, alarm.minute);
-  const result = await scheduleAlarmNotification(next);
+  const result = await scheduleAlarmNotification(alarm.hour, alarm.minute);
   return {
     alarm: { ...alarm, notificationId: result.id, nextFire: next.getTime() },
     warning: result.warning,
@@ -199,14 +236,13 @@ export function AlarmClock() {
       let due = false;
 
       for (const alarm of loaded) {
-        if (shouldRing(alarm, at)) {
-          due = true;
-          next.push(alarm);
-          continue;
-        }
+        const ringingNow = shouldRing(alarm, at);
         const scheduled = await scheduleSaved(alarm);
         warning = scheduled.warning ?? warning;
-        next.push(scheduled.alarm);
+        next.push(
+          ringingNow ? { ...scheduled.alarm, nextFire: alarm.nextFire } : scheduled.alarm,
+        );
+        if (ringingNow) due = true;
       }
 
       next.sort(byTime);
@@ -275,6 +311,12 @@ export function AlarmClock() {
       setRinging(true);
     }
   }, [alarms, now, ringing]);
+
+  useEffect(() => {
+    if (!ringing) return;
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => true);
+    return () => subscription.remove();
+  }, [ringing]);
 
   useEffect(() => {
     if (!ringing || Platform.OS === 'web') return;
@@ -580,7 +622,11 @@ export function AlarmClock() {
         </ScrollView>
       </View>
 
-      {ringing ? (
+      <Modal
+        visible={ringing && !pickerOpen && ActiveMinigame === null}
+        animationType="none"
+        presentationStyle="fullScreen"
+        onRequestClose={() => {}}>
         <View style={[styles.ringing, { paddingTop: insets.top + Spacing.four, paddingBottom: insets.bottom + Spacing.four }]}>
           <ThemedText type="title" style={styles.ringingTitle}>
             Budzik
@@ -595,7 +641,7 @@ export function AlarmClock() {
             <ThemedText style={styles.stopLabel}>Wyłącz</ThemedText>
           </Pressable>
         </View>
-      ) : null}
+      </Modal>
 
       <Modal
         visible={pickerOpen || ActiveMinigame !== null}
@@ -767,11 +813,7 @@ const styles = StyleSheet.create({
     paddingVertical: Spacing.three,
   },
   ringing: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
+    flex: 1,
     backgroundColor: '#111827',
     alignItems: 'center',
     justifyContent: 'center',

@@ -1,6 +1,5 @@
 import React from 'react';
 import { AlarmDismissGame } from '@/components/minigames/alarm-dismiss-game';
-import { RunnerGame } from '@/components/minigames/runner';
 import { Sudoku } from '@/components/minigames/sudoku';
 
 export type MinigameProps = {
@@ -22,12 +21,6 @@ export const MINIGAMES: MinigameDefinition[] = [
     title: 'Pobudka',
     description: 'Sześć zadań, zanim budzik zamilknie.',
     Component: AlarmDismissGame,
-  },
-  {
-    id: 'runner',
-    title: 'Bieg',
-    description: 'Bieg w 3D. Sterujesz gestami: boki, skok i ślizg.',
-    Component: RunnerGame,
   },
   {
     id: 'sudoku',
