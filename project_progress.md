@@ -62,3 +62,10 @@ oczywiście zgodnej z regułami gry) planszy do minigry sudoku.
 W połączeniu z losowaną liczbą "usuwanych" pól (od 7 do 9)
 zapewnia to różnorodność rozgrywek, a także odpowiedni poziom
 trudności - około połowa planszy jest nieuzupełniona.
+
+#### Tydzień 30.11 - 06.12
+
+Dodaliśmy prostą mini-grę quizową z losowym pytaniem i trzema
+odpowiedziami w formie wyboru jednokrotnego. Poprawna odpowiedź
+wyłącza budzik, a po wyborze błędnej odpowiedzi aktywowany jest
+30-sekundowy timeout blokujący kolejne próby.
