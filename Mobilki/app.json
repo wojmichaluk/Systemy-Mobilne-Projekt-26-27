@@ -8,9 +8,14 @@
     "scheme": "mobilki",
     "userInterfaceStyle": "automatic",
     "ios": {
-      "icon": "./assets/expo.icon"
+      "bundleIdentifier": "com.jakubsadkiewicz.mobilki.budzik",
+      "icon": "./assets/expo.icon",
+      "infoPlist": {
+        "UIBackgroundModes": ["audio"]
+      }
     },
     "android": {
+      "package": "com.mobilki.budzik",
       "permissions": [
         "android.permission.SCHEDULE_EXACT_ALARM",
         "android.permission.USE_EXACT_ALARM"
@@ -32,7 +37,16 @@
       [
         "expo-notifications",
         {
-          "sounds": ["./assets/sounds/alarm.wav"]
+          "sounds": ["./assets/sounds/alarm_ring.wav"],
+          "enableRemoteNotifications": false
+        }
+      ],
+      [
+        "react-native-alarm-scheduler",
+        {
+          "alarmKitUsageDescription": "Aplikacja potrzebuje dostępu do budzików, aby alarm dzwonił nawet przy wyłączonej aplikacji i zablokowanym ekranie.",
+          "addUseExactAlarmPermission": true,
+          "iosAlarmSounds": ["./assets/sounds/alarm_ring.caf"]
         }
       ],
       [

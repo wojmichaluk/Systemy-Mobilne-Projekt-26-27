@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, BackHandler, Modal, Platform, Pressable, ScrollView, StyleSheet, Vibration, View } from 'react-native';
+import { isRunningInExpoGo } from 'expo';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 
 import { ThemedText } from '@/components/themed-text';
@@ -8,23 +9,59 @@ import { getRandomMinigame, MINIGAMES, MinigameComponent } from '@/components/mi
 import { Fonts, Spacing } from '@/constants/theme';
 import { useScreenInsets } from '@/hooks/use-screen-insets';
 import { useTheme } from '@/hooks/use-theme';
-import { createSavedAlarm, loadSavedAlarms, persistSavedAlarms, type SavedAlarm } from '@/lib/saved-alarms';
+import {
+  cancelNativeAlarm,
+  completeNativeAlarm,
+  holdNativeAlarmRing,
+  reconcileActiveNativeAlarm,
+  releaseNativeAlarmHold,
+  scheduleNativeAlarm,
+  subscribeNativeAlarmEvents,
+} from '@/lib/native-alarm';
+import {
+  ALL_DAYS,
+  DAY_ORDER,
+  createSavedAlarm,
+  dayLabel,
+  describeDays,
+  loadSavedAlarms,
+  persistSavedAlarms,
+  type SavedAlarm,
+} from '@/lib/saved-alarms';
 
-const ALARM_CHANNEL = 'alarm-v2';
-const ALARM_SOUND = 'alarm.wav';
+const ALARM_CHANNEL = 'alarm-v4';
+const ALARM_CATEGORY = 'alarm-ring';
+const ALARM_NOTIFICATION_SOUND = 'alarm_ring.wav';
 const EXACT_ALARM_WARNING = 'Brak zgody na dokładny alarm. Godzina może się przesunąć.';
+const ALARM_HORIZON = 4;
+const ALARM_BURST_SECONDS = [0, 30, 60, 90, 120, 150];
 
 function pad(value: number) {
   return String(value).padStart(2, '0');
 }
 
-function nextAlarmDate(hour: number, minute: number, from = new Date()) {
-  const target = new Date(from);
-  target.setHours(hour, minute, 0, 0);
-  if (target.getTime() <= from.getTime()) {
-    target.setDate(target.getDate() + 1);
+function nextAlarmDate(hour: number, minute: number, days: number[], from = new Date()) {
+  const allowed = new Set(days);
+  for (let offset = 0; offset < 8; offset += 1) {
+    const target = new Date(from);
+    target.setDate(from.getDate() + offset);
+    target.setHours(hour, minute, 0, 0);
+    if (!allowed.has(target.getDay()) || target.getTime() <= from.getTime()) continue;
+    return target;
   }
-  return target;
+
+  const fallback = new Date(from);
+  fallback.setDate(from.getDate() + 1);
+  fallback.setHours(hour, minute, 0, 0);
+  return fallback;
+}
+
+function whenLabel(target: Date, now: Date) {
+  const dayStart = (date: Date) => new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const diffDays = Math.round((dayStart(target) - dayStart(now)) / 86_400_000);
+  if (diffDays <= 0) return '';
+  if (diffDays === 1) return 'jutro ';
+  return `${dayLabel(target.getDay())} `;
 }
 
 function formatClock(date: Date) {
@@ -41,6 +78,17 @@ function formatRemaining(target: Date, now: Date) {
   return `za ${minutes} min`;
 }
 
+function upcomingAlarmDates(hour: number, minute: number, days: number[], count: number, from = new Date()) {
+  const dates: Date[] = [];
+  let cursor = from;
+  for (let index = 0; index < count; index += 1) {
+    const next = nextAlarmDate(hour, minute, days, cursor);
+    dates.push(next);
+    cursor = new Date(next.getTime() + 1000);
+  }
+  return dates;
+}
+
 function defaultAlarm() {
   const next = new Date(Date.now() + 60_000);
   return { hour: next.getHours(), minute: next.getMinutes() };
@@ -55,32 +103,61 @@ function isAlarmNotification(notification: { request: { content: { data?: unknow
   return alarm === true || alarm === 'true';
 }
 
+function getAlarmIdFromNotification(notification: { request: { content: { data?: unknown } } }) {
+  const data = notification.request.content.data;
+  if (!data || typeof data !== 'object') return null;
+  const alarmId = (data as { alarmId?: unknown }).alarmId;
+  return typeof alarmId === 'string' ? alarmId : null;
+}
+
 let exactAlarmAsked = false;
 
 async function prepareNotifications() {
   const Notifications = await import('expo-notifications');
   Notifications.setNotificationHandler({
     handleNotification: async () => ({
-      shouldPlaySound: false,
+      shouldPlaySound: AppState.currentState !== 'active',
       shouldSetBadge: false,
       shouldShowBanner: true,
       shouldShowList: true,
     }),
   });
-  if (Platform.OS === 'android') {
+  if (Platform.OS !== 'web') {
     try {
-      await Notifications.deleteNotificationChannelAsync('alarm');
+      await Notifications.setNotificationCategoryAsync(ALARM_CATEGORY, [
+        {
+          identifier: 'open-game',
+          buttonTitle: 'Rozwiąż grę',
+          options: { opensAppToForeground: true },
+        },
+      ]);
     } catch {
-      // Stary kanał mógł już nie istnieć. Jego dźwięku Android i tak nie pozwala zmienić.
+      // Kategoria powiadomień jest opcjonalna.
+    }
+  }
+  if (Platform.OS === 'android') {
+    for (const staleChannel of ['alarm', 'alarm-v2', 'alarm-v3']) {
+      try {
+        await Notifications.deleteNotificationChannelAsync(staleChannel);
+      } catch {
+        // Stary kanał mógł już nie istnieć. Jego ustawień Android i tak nie pozwala zmienić.
+      }
     }
     await Notifications.setNotificationChannelAsync(ALARM_CHANNEL, {
       name: 'Budzik',
       importance: Notifications.AndroidImportance.MAX,
+      bypassDnd: true,
+      lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
+      enableVibrate: true,
       vibrationPattern: [0, 500, 200, 500],
-      sound: ALARM_SOUND,
+      ...(isRunningInExpoGo() ? {} : { sound: ALARM_NOTIFICATION_SOUND }),
       audioAttributes: {
         usage: Notifications.AndroidAudioUsage.ALARM,
         contentType: Notifications.AndroidAudioContentType.SONIFICATION,
+        flags: {
+          enforceAudibility: true,
+          requestHardwareAudioVideoSynchronization: false,
+        },
       },
     });
   }
@@ -103,59 +180,84 @@ async function exactAlarmWarning(
   }
 }
 
-async function scheduleAlarmNotification(hour: number, minute: number) {
+async function scheduleAlarmNotification(
+  alarmId: string,
+  hour: number,
+  minute: number,
+  days: number[],
+) {
   const Notifications = await prepareNotifications();
   if (!Notifications) {
-    return { id: null, warning: 'W przeglądarce budzik działa tylko przy otwartej karcie.' };
+    return { ids: [] as string[], warning: 'W przeglądarce budzik działa tylko przy otwartej karcie.' };
   }
 
   const current = await Notifications.getPermissionsAsync();
   let status = current.status;
   if (status !== 'granted') {
-    status = (await Notifications.requestPermissionsAsync()).status;
+    status = (
+      await Notifications.requestPermissionsAsync({
+        ios: { allowAlert: true, allowBadge: false, allowSound: true },
+      })
+    ).status;
   }
   if (status !== 'granted') {
     return {
-      id: null,
+      ids: [] as string[],
       warning: 'Brak zgody na powiadomienia. Budzik zadzwoni tylko przy otwartej aplikacji.',
     };
   }
 
   const exactWarning = await exactAlarmWarning(Notifications);
-
+  const sound = isRunningInExpoGo() ? true : ALARM_NOTIFICATION_SOUND;
+  const dates = upcomingAlarmDates(hour, minute, days, ALARM_HORIZON);
+  const ids: string[] = [];
   try {
-    const id = await Notifications.scheduleNotificationAsync({
-      content: {
-        title: 'Budzik',
-        body: 'Pora wstawać',
-        sound: ALARM_SOUND,
-        priority: Notifications.AndroidNotificationPriority.MAX,
-        vibrate: [0, 500, 200, 500],
-        autoDismiss: false,
-        data: { alarm: true },
-      },
-      trigger: {
-        type: Notifications.SchedulableTriggerInputTypes.DAILY,
-        hour,
-        minute,
-        channelId: ALARM_CHANNEL,
-        ...(Platform.OS === 'android' ? { delivery: 'alarmClock' as const } : {}),
-      },
-    });
-    return { id, warning: exactWarning };
+    for (let index = 0; index < dates.length; index += 1) {
+      const offsets = index === 0 ? ALARM_BURST_SECONDS : [0];
+      for (const offset of offsets) {
+        const id = await Notifications.scheduleNotificationAsync({
+          content: {
+            title: 'Budzik',
+            body: 'Pora wstawać — otwórz, aby rozwiązać grę',
+            sound,
+            categoryIdentifier: ALARM_CATEGORY,
+            interruptionLevel: 'timeSensitive',
+            priority: Notifications.AndroidNotificationPriority.MAX,
+            vibrate: [0, 500, 200, 500],
+            autoDismiss: false,
+            sticky: true,
+            data: { alarm: true, alarmId },
+          },
+          trigger: {
+            type: Notifications.SchedulableTriggerInputTypes.DATE,
+            date: new Date(dates[index].getTime() + offset * 1000),
+            channelId: ALARM_CHANNEL,
+            ...(Platform.OS === 'android' ? { delivery: 'alarmClock' as const } : {}),
+          },
+        });
+        ids.push(id);
+      }
+    }
+    return { ids, warning: exactWarning };
   } catch (error) {
+    await cancelAlarmNotification(ids);
     if (Platform.OS !== 'web') throw error;
     return {
-      id: null,
+      ids: [] as string[],
       warning: 'W przeglądarce budzik działa tylko przy otwartej karcie.',
     };
   }
 }
 
-async function cancelAlarmNotification(id: string | null) {
+async function cancelAlarmNotification(ids: string[]) {
+  if (ids.length === 0) return;
   const Notifications = await import('expo-notifications');
-  if (id) {
-    await Notifications.cancelScheduledNotificationAsync(id);
+  for (const id of ids) {
+    try {
+      await Notifications.cancelScheduledNotificationAsync(id);
+    } catch {
+      // Powiadomienie mogło już wygasnąć lub zostać usunięte.
+    }
   }
 }
 
@@ -164,16 +266,40 @@ function byTime(a: SavedAlarm, b: SavedAlarm) {
 }
 
 async function scheduleSaved(alarm: SavedAlarm) {
-  await cancelAlarmNotification(alarm.notificationId);
+  await Promise.all([
+    cancelAlarmNotification(alarm.notificationIds),
+    cancelNativeAlarm(alarm.id),
+  ]);
   if (!alarm.enabled) {
-    return { alarm: { ...alarm, notificationId: null, nextFire: null }, warning: null as string | null };
+    return {
+      alarm: { ...alarm, notificationIds: [], nextFire: null, scheduleMode: undefined },
+      warning: null as string | null,
+    };
   }
 
-  const next = nextAlarmDate(alarm.hour, alarm.minute);
-  const result = await scheduleAlarmNotification(alarm.hour, alarm.minute);
+  const next = nextAlarmDate(alarm.hour, alarm.minute, alarm.days);
+  const nativeResult = await scheduleNativeAlarm(alarm);
+  if (nativeResult.scheduled) {
+    return {
+      alarm: {
+        ...alarm,
+        notificationIds: [],
+        nextFire: next.getTime(),
+        scheduleMode: 'native' as const,
+      },
+      warning: nativeResult.warning,
+    };
+  }
+
+  const result = await scheduleAlarmNotification(alarm.id, alarm.hour, alarm.minute, alarm.days);
   return {
-    alarm: { ...alarm, notificationId: result.id, nextFire: next.getTime() },
-    warning: result.warning,
+    alarm: {
+      ...alarm,
+      notificationIds: result.ids,
+      nextFire: next.getTime(),
+      scheduleMode: 'notification' as const,
+    },
+    warning: result.warning ?? nativeResult.warning,
   };
 }
 
@@ -192,20 +318,165 @@ function isStale(alarm: SavedAlarm, at: number) {
   return alarm.enabled && alarm.nextFire != null && alarm.nextFire <= at && !shouldRing(alarm, at);
 }
 
+type AlarmPlayer = {
+  loop: boolean;
+  play: () => void;
+  pause: () => void;
+  remove: () => void;
+  volume: number;
+  replace: (source: number) => void;
+  shouldCorrectPitch: boolean;
+  setPlaybackRate: (rate: number) => void;
+  setActiveForLockScreen: (
+    active: boolean,
+    metadata?: { title?: string; artist?: string },
+    options?: {
+      showSeekForward?: boolean;
+      showSeekBackward?: boolean;
+      showNextTrack?: boolean;
+      showPreviousTrack?: boolean;
+    },
+  ) => void;
+};
+
+const ALARM_ASSET = require('@/assets/sounds/alarm.wav') as number;
+const KEEPALIVE_ASSET = require('@/assets/sounds/keepalive.wav') as number;
+const LOCK_SCREEN_META = { title: 'Budzik', artist: 'Pora wstawać' };
+const LOCK_SCREEN_OPTIONS = {
+  showSeekForward: false,
+  showSeekBackward: false,
+  showNextTrack: false,
+  showPreviousTrack: false,
+};
+
+let activeAlarmPlayer: AlarmPlayer | null = null;
+let audioGeneration = 0;
+let playbackKind: 'idle' | 'armed' | 'ringing' = 'idle';
+let wantRinging = false;
+let ensurePlayerTask: Promise<AlarmPlayer | null> | null = null;
+let audioModeChain: Promise<void> = Promise.resolve();
+
+function enqueueAudioMode(ringingNow: boolean, background: boolean) {
+  audioModeChain = audioModeChain
+    .then(async () => {
+      const { setAudioModeAsync } = await import('expo-audio');
+      await setAudioModeAsync({
+        playsInSilentMode: true,
+        interruptionMode: ringingNow ? 'doNotMix' : 'mixWithOthers',
+        shouldPlayInBackground: background,
+      });
+    })
+    .catch(() => undefined);
+  return audioModeChain;
+}
+
+function stopAlarmSound() {
+  audioGeneration += 1;
+  playbackKind = 'idle';
+  const player = activeAlarmPlayer;
+  activeAlarmPlayer = null;
+  if (!player) return;
+  try {
+    player.setActiveForLockScreen(false);
+  } catch {
+    // Ekran blokady mógł nie być podpięty.
+  }
+  try {
+    player.loop = false;
+    player.volume = 0;
+    player.pause();
+    player.remove();
+  } catch {
+    // Odtwarzacz mógł już zostać zwolniony.
+  }
+  void enqueueAudioMode(false, false);
+}
+
+async function ensureAlarmPlayer() {
+  if (activeAlarmPlayer) return activeAlarmPlayer;
+  if (ensurePlayerTask) return ensurePlayerTask;
+
+  const generation = audioGeneration;
+  ensurePlayerTask = (async () => {
+    const { createAudioPlayer } = await import('expo-audio');
+    await enqueueAudioMode(wantRinging, true);
+    if (generation !== audioGeneration || activeAlarmPlayer) return activeAlarmPlayer;
+    const nextPlayer = createAudioPlayer(KEEPALIVE_ASSET, { keepAudioSessionActive: true });
+    nextPlayer.loop = true;
+    nextPlayer.volume = 1;
+    if (generation !== audioGeneration) {
+      nextPlayer.pause();
+      nextPlayer.remove();
+      return null;
+    }
+    activeAlarmPlayer = nextPlayer;
+    playbackKind = 'armed';
+    nextPlayer.play();
+    return nextPlayer;
+  })();
+
+  try {
+    return await ensurePlayerTask;
+  } finally {
+    ensurePlayerTask = null;
+  }
+}
+
+async function applyAlarmPlayback() {
+  const player = await ensureAlarmPlayer();
+  if (!player || player !== activeAlarmPlayer) return;
+  await enqueueAudioMode(wantRinging, true);
+  if (player !== activeAlarmPlayer) return;
+  player.loop = true;
+  if (wantRinging) {
+    if (playbackKind !== 'ringing') {
+      player.replace(ALARM_ASSET);
+      player.shouldCorrectPitch = true;
+      player.setPlaybackRate(1);
+    }
+    player.volume = 1;
+    try {
+      player.setActiveForLockScreen(true, LOCK_SCREEN_META, LOCK_SCREEN_OPTIONS);
+    } catch {
+      // Sterowanie z ekranu blokady jest dodatkowe wobec samego dźwięku.
+    }
+    player.play();
+    playbackKind = 'ringing';
+    return;
+  }
+  if (playbackKind !== 'armed') {
+    player.replace(KEEPALIVE_ASSET);
+    player.setPlaybackRate(1);
+  }
+  try {
+    player.setActiveForLockScreen(false);
+  } catch {
+    // Ekran blokady mógł nie być podpięty.
+  }
+  player.volume = 1;
+  player.play();
+  playbackKind = 'armed';
+}
+
 export function AlarmClock() {
   const theme = useTheme();
   const insets = useScreenInsets();
   const [now, setNow] = useState<Date | null>(null);
   const [hour, setHour] = useState(7);
   const [minute, setMinute] = useState(0);
+  const [days, setDays] = useState<number[]>(ALL_DAYS);
   const [alarms, setAlarms] = useState<SavedAlarm[]>([]);
   const [ready, setReady] = useState(false);
   const [ringing, setRinging] = useState(false);
+  const [activeNativeAlarmId, setActiveNativeAlarmId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [ActiveMinigame, setActiveMinigame] = useState<MinigameComponent | null>(null);
   const alarmsRef = useRef<SavedAlarm[]>([]);
+  const activeNativeAlarmIdRef = useRef<string | null>(null);
+  const ringingRef = useRef(false);
+  const suppressRingRef = useRef(false);
   const chain = useRef(Promise.resolve());
   const runLocked = useRef(<T,>(task: () => Promise<T>) => {
     const result = chain.current.then(task, task);
@@ -215,6 +486,29 @@ export function AlarmClock() {
     );
     return result;
   }).current;
+
+  ringingRef.current = ringing;
+
+  const triggerRinging = useCallback(
+    (options?: { alarmId?: string | null; openMinigame?: boolean }) => {
+      if (suppressRingRef.current) return;
+      const candidateId =
+        options?.alarmId ??
+        activeNativeAlarmIdRef.current ??
+        alarmsRef.current.find((alarm) => shouldRing(alarm, Date.now()))?.id ??
+        null;
+      if (candidateId) {
+        activeNativeAlarmIdRef.current = candidateId;
+        setActiveNativeAlarmId(candidateId);
+      }
+      setRinging(true);
+      if (options?.openMinigame) {
+        setPickerOpen(false);
+        setActiveMinigame((current: MinigameComponent | null) => current ?? getRandomMinigame());
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     const start = new Date();
@@ -229,20 +523,28 @@ export function AlarmClock() {
   useEffect(() => {
     let active = true;
     void runLocked(async () => {
-      const loaded = await loadSavedAlarms();
+      const [loaded, activeNative] = await Promise.all([
+        loadSavedAlarms(),
+        reconcileActiveNativeAlarm(RING_GRACE_MS),
+      ]);
       const at = Date.now();
       const next: SavedAlarm[] = [];
       let warning: string | null = null;
-      let due = false;
+      let dueAlarmId: string | null = activeNative?.alarmId ?? null;
 
       for (const alarm of loaded) {
-        const ringingNow = shouldRing(alarm, at);
+        const ringingNow = shouldRing(alarm, at) || activeNative?.alarmId === alarm.id;
+        if (ringingNow && alarm.scheduleMode === 'native') {
+          next.push(alarm);
+          dueAlarmId = dueAlarmId ?? alarm.id;
+          continue;
+        }
         const scheduled = await scheduleSaved(alarm);
         warning = scheduled.warning ?? warning;
         next.push(
           ringingNow ? { ...scheduled.alarm, nextFire: alarm.nextFire } : scheduled.alarm,
         );
-        if (ringingNow) due = true;
+        if (ringingNow) dueAlarmId = dueAlarmId ?? alarm.id;
       }
 
       next.sort(byTime);
@@ -252,28 +554,47 @@ export function AlarmClock() {
       setAlarms(next);
       setNotice(warning);
       setReady(true);
-      if (due) setRinging(true);
+      if (activeNative) {
+        triggerRinging({
+          alarmId: activeNative.alarmId,
+          openMinigame: activeNative.openMinigameImmediately,
+        });
+      } else if (dueAlarmId) {
+        triggerRinging({ alarmId: dueAlarmId });
+      }
     });
     return () => {
       active = false;
     };
-  }, [runLocked]);
+  }, [runLocked, triggerRinging]);
 
   useEffect(() => {
     let received: Subscription | undefined;
     let response: Subscription | undefined;
+    let unsubscribeNative: (() => void) | undefined;
     let active = true;
 
     prepareNotifications().then((Notifications) => {
       if (!Notifications || !active) return;
 
-      const openGame = (notification: { request: { content: { data?: unknown } } }) => {
-        if (isAlarmNotification(notification)) setRinging(true);
+      const openGame = (
+        notification: { request: { content: { data?: unknown } } },
+        openMinigame = false,
+      ) => {
+        if (suppressRingRef.current) return;
+        if (isAlarmNotification(notification)) {
+          triggerRinging({
+            alarmId: getAlarmIdFromNotification(notification),
+            openMinigame,
+          });
+        }
       };
 
-      received = Notifications.addNotificationReceivedListener(openGame);
+      received = Notifications.addNotificationReceivedListener((notification) => {
+        openGame(notification, false);
+      });
       response = Notifications.addNotificationResponseReceivedListener((event) => {
-        openGame(event.notification);
+        openGame(event.notification, true);
       });
 
       if (Platform.OS !== 'web') {
@@ -281,38 +602,87 @@ export function AlarmClock() {
         if (last && isAlarmNotification(last.notification)) {
           const stamp = last.notification.date;
           const firedAt = stamp > 10_000_000_000 ? stamp : stamp * 1000;
-          if (Date.now() - firedAt < 2 * 60 * 1000) setRinging(true);
+          if (!suppressRingRef.current && Date.now() - firedAt < RING_GRACE_MS) {
+            triggerRinging({
+              alarmId: getAlarmIdFromNotification(last.notification),
+              openMinigame: true,
+            });
+          }
           Notifications.clearLastNotificationResponse();
         }
       }
     });
 
+    void subscribeNativeAlarmEvents((nativeAlarm) => {
+      if (!active) return;
+      triggerRinging({
+        alarmId: nativeAlarm.alarmId,
+        openMinigame: nativeAlarm.openMinigameImmediately,
+      });
+    }).then((cleanup) => {
+      if (!active) {
+        cleanup();
+      } else {
+        unsubscribeNative = cleanup;
+      }
+    });
+
     const appState = AppState.addEventListener('change', (nextState) => {
-      if (nextState !== 'active') return;
-      const at = Date.now();
-      if (alarmsRef.current.some((alarm) => shouldRing(alarm, at))) {
-        setRinging(true);
+      if (nextState !== 'active') {
+        if (ringingRef.current && activeNativeAlarmIdRef.current) {
+          void releaseNativeAlarmHold(activeNativeAlarmIdRef.current);
+        }
         return;
       }
-      if (alarmsRef.current.some((alarm) => isStale(alarm, at))) {
-        void runLocked(() => refreshStale(at));
-      }
+
+      void reconcileActiveNativeAlarm(RING_GRACE_MS).then((activeNative) => {
+        if (!active) return;
+        if (activeNative) {
+          triggerRinging({
+            alarmId: activeNative.alarmId,
+            openMinigame: activeNative.openMinigameImmediately,
+          });
+          return;
+        }
+        const at = Date.now();
+        const due = alarmsRef.current.find((alarm) => shouldRing(alarm, at));
+        if (!suppressRingRef.current && due) {
+          triggerRinging({ alarmId: due.id });
+          return;
+        }
+        if (alarmsRef.current.some((alarm) => isStale(alarm, at))) {
+          void runLocked(() => refreshStale(at));
+        }
+      });
     });
 
     return () => {
       active = false;
       received?.remove();
       response?.remove();
+      unsubscribeNative?.();
       appState.remove();
     };
-  }, []);
+  }, [runLocked, triggerRinging]);
 
   useEffect(() => {
-    if (ringing || now == null) return;
-    if (alarms.some((alarm) => shouldRing(alarm, now.getTime()))) {
-      setRinging(true);
+    if (ringing || now == null || suppressRingRef.current) return;
+    const due = alarms.find((alarm) => shouldRing(alarm, now.getTime()));
+    if (due) {
+      triggerRinging({ alarmId: due.id });
     }
-  }, [alarms, now, ringing]);
+  }, [alarms, now, ringing, triggerRinging]);
+
+  useEffect(() => {
+    if (!ringing || !activeNativeAlarmId || Platform.OS === 'web') return;
+    const renewHold = () => {
+      if (AppState.currentState !== 'active') return;
+      void holdNativeAlarmRing(activeNativeAlarmId, 45);
+    };
+    renewHold();
+    const id = setInterval(renewHold, 25_000);
+    return () => clearInterval(id);
+  }, [activeNativeAlarmId, ringing]);
 
   useEffect(() => {
     if (!ringing) return;
@@ -333,65 +703,46 @@ export function AlarmClock() {
     };
   }, [ringing]);
 
+  const needsKeepalive =
+    ready && alarms.some((alarm) => alarm.enabled && alarm.scheduleMode !== 'native');
+
   useEffect(() => {
-    if (!ringing || Platform.OS === 'web') return;
-    let removed = false;
+    if (Platform.OS === 'web') return;
+    wantRinging = ringing;
+    if (!needsKeepalive && !ringing) {
+      stopAlarmSound();
+      return;
+    }
+    let cancelled = false;
     let level = 0;
-    let player:
-      | {
-          loop: boolean;
-          play: () => void;
-          remove: () => void;
-          volume: number;
-          shouldCorrectPitch: boolean;
-          setPlaybackRate: (rate: number) => void;
-        }
-      | undefined;
 
     const applyIntensity = () => {
-      if (!player) return;
-      const step = Math.min(level, 8);
-      const rate = Math.min(2, 1 + step * 0.14);
-      player.shouldCorrectPitch = false;
+      const player = activeAlarmPlayer;
+      if (!wantRinging || !player || playbackKind !== 'ringing') return;
+      const step = Math.min(level, 4);
+      player.shouldCorrectPitch = true;
       player.volume = 1;
-      player.setPlaybackRate(rate);
+      player.setPlaybackRate(1 + step * 0.03);
     };
 
-    const intensityTimer = setInterval(() => {
-      level += 1;
-      applyIntensity();
-    }, 20_000);
+    const intensityTimer = ringing
+      ? setInterval(() => {
+          level += 1;
+          applyIntensity();
+        }, 45_000)
+      : undefined;
 
-    void (async () => {
-      try {
-        const { createAudioPlayer, setAudioModeAsync } = await import('expo-audio');
-        await setAudioModeAsync({
-          playsInSilentMode: true,
-          interruptionMode: 'doNotMix',
-          shouldPlayInBackground: true,
-        });
-        if (removed) return;
-        const nextPlayer = createAudioPlayer(require('@/assets/sounds/alarm.wav'));
-        nextPlayer.loop = true;
-        nextPlayer.volume = 1;
-        player = nextPlayer;
-        if (removed) {
-          nextPlayer.remove();
-          return;
-        }
-        nextPlayer.play();
-        applyIntensity();
-      } catch {
-        // Wibracja zostaje, nawet gdy odtworzenie dźwięku się nie uda.
-      }
-    })();
+    void applyAlarmPlayback()
+      .then(() => {
+        if (!cancelled) applyIntensity();
+      })
+      .catch(() => undefined);
 
     return () => {
-      removed = true;
-      clearInterval(intensityTimer);
-      player?.remove();
+      cancelled = true;
+      if (intensityTimer) clearInterval(intensityTimer);
     };
-  }, [ringing]);
+  }, [needsKeepalive, ringing]);
 
   async function refreshStale(at: number) {
     const next: SavedAlarm[] = [];
@@ -432,16 +783,37 @@ export function AlarmClock() {
     setActiveMinigame(null);
     setPickerOpen(false);
     if (!ringing) return;
+    stopAlarmSound();
+    Vibration.cancel();
+    suppressRingRef.current = true;
+    const at = Date.now();
+    const dueIds = new Set(
+      alarmsRef.current.filter((alarm) => shouldRing(alarm, at)).map((alarm) => alarm.id),
+    );
+    const activeNativeId = activeNativeAlarmIdRef.current;
+    if (activeNativeId) {
+      dueIds.add(activeNativeId);
+    }
+    activeNativeAlarmIdRef.current = null;
+    setActiveNativeAlarmId(null);
+
+    const postponed = alarmsRef.current.map((alarm) => {
+      if (!dueIds.has(alarm.id)) return alarm;
+      return {
+        ...alarm,
+        nextFire: nextAlarmDate(alarm.hour, alarm.minute, alarm.days, new Date(at)).getTime(),
+      };
+    });
+    alarmsRef.current = postponed;
+    setAlarms(postponed);
     setRinging(false);
     void runLocked(async () => {
-      const at = Date.now();
+      for (const id of dueIds) {
+        await completeNativeAlarm(id);
+      }
       const next: SavedAlarm[] = [];
-      for (const alarm of alarmsRef.current) {
-        if (alarm.enabled && alarm.nextFire != null && alarm.nextFire <= at + 5000) {
-          next.push((await scheduleSaved(alarm)).alarm);
-        } else {
-          next.push(alarm);
-        }
+      for (const alarm of postponed) {
+        next.push(dueIds.has(alarm.id) ? (await scheduleSaved(alarm)).alarm : alarm);
       }
       await commit(next);
       try {
@@ -450,6 +822,10 @@ export function AlarmClock() {
         await Notifications.dismissAllNotificationsAsync();
       } catch {
         // Na webie systemowe powiadomienia nie zawsze dają się zamknąć.
+      } finally {
+        setTimeout(() => {
+          suppressRingRef.current = false;
+        }, 3000);
       }
     });
   }
@@ -462,6 +838,15 @@ export function AlarmClock() {
     setMinute((value) => (value + delta + 60) % 60);
   }
 
+  function toggleDay(day: number) {
+    setDays((current) => {
+      if (current.includes(day)) {
+        return current.length === 1 ? current : current.filter((value) => value !== day);
+      }
+      return [...current, day];
+    });
+  }
+
   function saveAlarm() {
     void runLocked(async () => {
       if (alarmsRef.current.some((alarm) => alarm.hour === hour && alarm.minute === minute)) {
@@ -470,9 +855,9 @@ export function AlarmClock() {
       }
       setSaving(true);
       try {
-        const scheduled = await scheduleSaved(createSavedAlarm(hour, minute));
+        const scheduled = await scheduleSaved(createSavedAlarm(hour, minute, days));
         await commit([...alarmsRef.current, scheduled.alarm]);
-        setNotice(scheduled.warning ?? 'Budzik zapisany. Zadzwoni codziennie.');
+        setNotice(scheduled.warning ?? `Budzik zapisany. Zadzwoni ${describeDays(days)}.`);
       } catch {
         setNotice('Nie udało się zapisać budzika.');
       } finally {
@@ -509,7 +894,10 @@ export function AlarmClock() {
   function deleteAlarm(id: string) {
     void runLocked(async () => {
       const current = alarmsRef.current.find((alarm) => alarm.id === id);
-      await cancelAlarmNotification(current?.notificationId ?? null);
+      await Promise.all([
+        cancelAlarmNotification(current?.notificationIds ?? []),
+        cancelNativeAlarm(id),
+      ]);
       await commit(alarmsRef.current.filter((alarm) => alarm.id !== id));
       setNotice(null);
     });
@@ -519,7 +907,6 @@ export function AlarmClock() {
     .filter((alarm) => alarm.enabled && alarm.nextFire != null)
     .sort((a, b) => (a.nextFire ?? 0) - (b.nextFire ?? 0))[0];
   const soonestDate = soonest?.nextFire != null ? new Date(soonest.nextFire) : null;
-  const tomorrow = soonestDate != null && now != null && soonestDate.getDate() !== now.getDate();
 
   return (
     <ThemedView style={[styles.container, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
@@ -552,9 +939,31 @@ export function AlarmClock() {
           />
         </ThemedView>
 
+        <View style={styles.days}>
+          {DAY_ORDER.map((day) => {
+            const selected = days.includes(day);
+            return (
+              <Pressable
+                key={day}
+                accessibilityRole="button"
+                accessibilityState={{ selected }}
+                accessibilityLabel={dayLabel(day)}
+                onPress={() => toggleDay(day)}
+                style={[
+                  styles.day,
+                  { backgroundColor: selected ? '#3c87f7' : theme.backgroundSelected },
+                ]}>
+                <ThemedText type="small" style={selected ? styles.daySelected : undefined}>
+                  {dayLabel(day)}
+                </ThemedText>
+              </Pressable>
+            );
+          })}
+        </View>
+
         <ThemedText type="small" themeColor="textSecondary" style={styles.status}>
           {soonestDate
-            ? `Następny zadzwoni ${tomorrow ? 'jutro ' : ''}o ${pad(soonestDate.getHours())}:${pad(soonestDate.getMinutes())}${now ? `, ${formatRemaining(soonestDate, now)}` : ''}`
+            ? `Następny zadzwoni ${now ? whenLabel(soonestDate, now) : ''}o ${pad(soonestDate.getHours())}:${pad(soonestDate.getMinutes())}${now ? `, ${formatRemaining(soonestDate, now)}` : ''}`
             : ready
               ? 'Wybierz godzinę i zapisz budzik.'
               : 'Wczytuję zapisane budziki…'}
@@ -599,7 +1008,7 @@ export function AlarmClock() {
                     {pad(alarm.hour)}:{pad(alarm.minute)}
                   </ThemedText>
                   <ThemedText type="small" themeColor="textSecondary">
-                    {alarm.enabled ? 'Włączony, codziennie' : 'Wyłączony'}
+                    {alarm.enabled ? `Włączony, ${describeDays(alarm.days)}` : 'Wyłączony'}
                   </ThemedText>
                 </View>
                 <Pressable
@@ -775,6 +1184,21 @@ const styles = StyleSheet.create({
     gap: Spacing.four,
     borderRadius: Spacing.four,
     padding: Spacing.four,
+  },
+  days: {
+    alignSelf: 'stretch',
+    flexDirection: 'row',
+    gap: Spacing.one,
+  },
+  day: {
+    flex: 1,
+    minHeight: 40,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  daySelected: {
+    color: '#ffffff',
   },
   stepper: {
     gap: Spacing.two,
