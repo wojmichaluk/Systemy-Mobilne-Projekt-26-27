@@ -9,13 +9,35 @@ export type MinigameProps = {
 
 export type MinigameComponent = React.ComponentType<MinigameProps>;
 
-const MINIGAMES: MinigameComponent[] = [
-  AlarmDismissGame,
-  Sudoku,
-  Quiz,
+export type MinigameDefinition = {
+  id: string;
+  title: string;
+  description: string;
+  Component: MinigameComponent;
+};
+
+export const MINIGAMES: MinigameDefinition[] = [
+  {
+    id: 'alarm',
+    title: 'Pobudka',
+    description: 'Sześć zadań, zanim budzik zamilknie.',
+    Component: AlarmDismissGame,
+  },
+  {
+    id: 'sudoku',
+    title: 'Sudoku',
+    description: 'Uzupełnij planszę 4×4.',
+    Component: Sudoku,
+  },
+  {
+    id: 'quiz',
+    title: 'Quiz',
+    description: 'Jedno pytanie. Zła odpowiedź blokuje kolejną próbę na 30 sekund.',
+    Component: Quiz,
+  },
 ];
 
 export function getRandomMinigame(): MinigameComponent {
   const randomIndex = Math.floor(Math.random() * MINIGAMES.length);
-  return MINIGAMES[randomIndex];
+  return MINIGAMES[randomIndex].Component;
 }

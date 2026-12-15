@@ -1,11 +1,12 @@
 import { useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { MinigameComplete } from '@/components/minigames/minigame-complete';
+import { MinigameProps } from '@/components/minigames/registry';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
-import { MinigameProps } from '@/components/minigames/registry';
 import { Fonts, Spacing } from '@/constants/theme';
+import { useScreenInsets } from '@/hooks/use-screen-insets';
 import { useTheme } from '@/hooks/use-theme';
 
 type Cell = {
@@ -133,6 +134,7 @@ function isSolved(board: Board): boolean {
 
 export function Sudoku({ onSuccess }: MinigameProps) {
   const theme = useTheme();
+  const insets = useScreenInsets();
   const [board, setBoard] = useState<Board>(() => generateBoard());
   const [selected, setSelected] = useState<Position | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -171,29 +173,20 @@ export function Sudoku({ onSuccess }: MinigameProps) {
 
   if (completed) {
     return (
-      <ThemedView style={styles.container}>
-        <SafeAreaView style={[styles.safeArea, styles.victoryContainer]}>
-          <View style={styles.header}>
-            <ThemedText type="title">Gratulacje!</ThemedText>
-            <ThemedText type="small" themeColor="textSecondary" style={styles.victorySubtitle}>
-              Udało Ci się poprawnie rozwiązać Sudoku.
-            </ThemedText>
-          </View>
-
-          <Pressable
-            accessibilityRole="button"
-            onPress={onSuccess}
-            style={({ pressed }) => [styles.checkButton, { opacity: pressed ? 0.7 : 1 }]}>
-            <ThemedText style={styles.checkButtonText}>Wyłącz budzik</ThemedText>
-          </Pressable>
-        </SafeAreaView>
-      </ThemedView>
+      <MinigameComplete
+        message="Udało Ci się poprawnie rozwiązać Sudoku."
+        onDismiss={onSuccess}
+      />
     );
   }
 
   return (
     <ThemedView style={styles.container}>
-      <SafeAreaView style={styles.safeArea}>
+      <View
+        style={[
+          styles.safeArea,
+          { paddingTop: insets.top + Spacing.three, paddingBottom: insets.bottom + Spacing.three },
+        ]}>
         <View style={styles.header}>
           <ThemedText type="title">Sudoku</ThemedText>
           <ThemedText type="small" themeColor="textSecondary">
@@ -271,7 +264,7 @@ export function Sudoku({ onSuccess }: MinigameProps) {
           style={({ pressed }) => [styles.checkButton, { opacity: pressed ? 0.7 : 1 }]}>
           <ThemedText style={styles.checkButtonText}>Sprawdź</ThemedText>
         </Pressable>
-      </SafeAreaView>
+      </View>
     </ThemedView>
   );
 }
@@ -285,7 +278,6 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
     paddingHorizontal: Spacing.four,
-    paddingVertical: Spacing.four,
   },
   header: {
     alignItems: 'center',
@@ -367,12 +359,5 @@ const styles = StyleSheet.create({
   checkButtonText: {
     color: '#ffffff',
     fontWeight: '600',
-  },
-  victoryContainer: {
-    justifyContent: 'center',
-    gap: Spacing.five,
-  },
-  victorySubtitle: {
-    textAlign: 'center',
   },
 });
