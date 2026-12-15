@@ -65,7 +65,28 @@ trudności - około połowa planszy jest nieuzupełniona.
 
 #### Tydzień 30.11 - 06.12
 
-Dodaliśmy prostą mini-grę quizową z losowym pytaniem i trzema
-odpowiedziami w formie wyboru jednokrotnego. Poprawna odpowiedź
-wyłącza budzik, a po wyborze błędnej odpowiedzi aktywowany jest
-30-sekundowy timeout blokujący kolejne próby.
+W tym tygodniu ujednoliciliśmy interfejs minigier, żeby przebieg
+każdej gry był podobna: budzik dzwoni -> wybierana jest losowa
+minigra -> po ukończeniu pojawia się ekran końcowy, z poziomu
+którego dopiero można wyłączyć alarm.
+Usprawniliśmy mechanizm powiadomień, aby przybliżyć działanie
+budzika do wbudowanej aplikacji w telefonie.
+
+#### Tydzień 07.12 - 13.12
+
+W tym tygodniu dodaliśmy prostą minigrę quizową z losowym pytaniem
+i trzema odpowiedziami w formie wyboru jednokrotnego.
+Poprawna odpowiedź wyłącza budzik, a po wyborze błędnej odpowiedzi
+aktywowany jest 30-sekundowy timeout blokujący kolejne próby.
+Dodaliśmy także możliwość przetestowania każdej z minigier, niezależnie
+od ustawiania budzika.
+
+#### Tydzień 14.12 - 20.12
+
+W tym tygodniu rozwinęliśmy mechanizm powiadomień i dźwięku, podczas gdy
+budzik dzwoni.
+Dodaliśmy możliwość ustawienia wielu budzików, które są zapisywane w pamięci
+oraz które można później wyłączyć / usunąć.
+Budziki mogą być tworzone na ustalone dni tygodnia, a na podstawie zapisanych
+budzików zawsze jest wyświetlana informacja, za ile i o której zadzwoni następny.
+Przetestowaliśmy z sukcesem możliwość uruchomienia aplikacji na telefonie.
